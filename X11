@@ -1,0 +1,180 @@
+.github/workflows/apk.yml 
+name: Gerar APK
+on: [push, workflow_dispatch]
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Criar o projeto
+        run: |
+          mkdir -p app/src/main/java/app/x11
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'app.x11'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'app.x11'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '0.1'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-feature android:name="android.hardware.usb.host" />
+              <application android:label="X11 Config"
+                  android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboard|keyboardHidden|navigation">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          # Protocolo baseado em projetos comunitários de engenharia reversa
+          cat > app/src/main/java/app/x11/MainActivity.java <<'EOF'
+          package app.x11;
+
+          import android.app.Activity;
+          import android.app.PendingIntent;
+          import android.content.Intent;
+          import android.hardware.usb.*;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.SystemClock;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+              private TextView status;
+              private boolean busy;
+
+              private interface Job {
+                  String run(UsbDeviceConnection c, UsbInterface i);
+              }
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(48, 48, 48, 48);
+                  status = new TextView(this);
+                  status.setTextSize(18);
+                  status.setText("Conecte o cabo ou o receptor 2.4G pelo OTG.");
+                  box.addView(status);
+                  int[] hz = {125, 250, 500, 1000};
+                  int[] code = {8, 4, 2, 1};
+                  for (int n = 0; n < hz.length; n++) {
+                      final int h = hz[n], v = code[n];
+                      addButton(box, "Polling " + h + " Hz", () -> run((c, i) -> polling(c, i, h, v)));
+                  }
+                  addButton(box, "Ver bateria (receptor 2.4G)", () -> run(this::battery));
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(box);
+                  setContentView(scroll);
+              }
+
+              private void addButton(LinearLayout box, String text, Runnable action) {
+                  Button button = new Button(this);
+                  button.setText(text);
+                  button.setOnClickListener(x -> action.run());
+                  box.addView(button);
+              }
+
+              private void run(Job job) {
+                  if (busy) return;
+                  UsbManager m = (UsbManager) getSystemService(USB_SERVICE);
+                  UsbDevice dev = null;
+                  for (UsbDevice d : m.getDeviceList().values()) {
+                      int p = d.getProductId();
+                      if (d.getVendorId() == 0x1D57 && (p == 0xFA60 || p == 0xFA55)) dev = d;
+                  }
+                  if (dev == null) {
+                      status.setText("X11 não encontrado. Confira o OTG, o cabo ou o receptor.");
+                      return;
+                  }
+                  if (!m.hasPermission(dev)) {
+                      int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
+                      Intent intent = new Intent("app.x11.USB").setPackage(getPackageName());
+                      m.requestPermission(dev, PendingIntent.getBroadcast(this, 0, intent, flags));
+                      status.setText("Aceite a permissão USB e toque no botão de novo.");
+                      return;
+                  }
+                  UsbInterface found = null;
+                  for (int n = 0; n < dev.getInterfaceCount(); n++) {
+                      if (dev.getInterface(n).getId() == 2) found = dev.getInterface(n);
+                  }
+                  UsbDeviceConnection c = found == null ? null : m.openDevice(dev);
+                  if (c == null) {
+                      status.setText("Não consegui abrir a interface de configuração.");
+                      return;
+                  }
+                  final UsbInterface i = found;
+                  busy = true;
+                  status.setText("Aguarde...");
+                  new Thread(() -> {
+                      String result = c.claimInterface(i, true)
+                          ? job.run(c, i) : "O Android não liberou a interface.";
+                      c.releaseInterface(i);
+                      c.close();
+                      runOnUiThread(() -> { status.setText(result); busy = false; });
+                  }).start();
+              }
+
+              private String polling(UsbDeviceConnection c, UsbInterface i, int hz, int v) {
+                  byte[] data = {6, 9, 1, (byte) v, (byte) ~v, 0, 0, 0, 0};
+                  // HID SET_REPORT, relatório do tipo Feature, ID 6
+                  int sent = c.controlTransfer(0x21, 0x09, 0x0306, i.getId(), data, data.length, 1000);
+                  SystemClock.sleep(300);
+                  return sent == data.length
+                      ? "Comando de " + hz + " Hz enviado." : "Falha ao enviar o comando.";
+              }
+
+              private String battery(UsbDeviceConnection c, UsbInterface i) {
+                  UsbEndpoint in = null;
+                  for (int n = 0; n < i.getEndpointCount(); n++) {
+                      if (i.getEndpoint(n).getDirection() == UsbConstants.USB_DIR_IN) in = i.getEndpoint(n);
+                  }
+                  if (in == null) return "Canal de status não encontrado.";
+                  byte[] r = new byte[64];
+                  long end = SystemClock.elapsedRealtime() + 6000;
+                  while (SystemClock.elapsedRealtime() < end) {
+                      int size = c.bulkTransfer(in, r, r.length, 1000);
+                      if (size >= 5 && r[0] == 3 && r[2] == 0x40 && (r[4] & 0xFF) <= 100) {
+                          return "Bateria: " + (r[4] & 0xFF) + "%" + (r[3] == 3 ? " (carregando)" : "");
+                      }
+                  }
+                  return "Sem resposta. Mexa o mouse e tente de novo.";
+              }
+          }
+          EOF
+
+      - run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x11-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
